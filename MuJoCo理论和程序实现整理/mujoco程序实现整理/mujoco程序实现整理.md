@@ -138,6 +138,8 @@ mj_crb 内的composite rigid body算法
 
 #### Stage 11: Compute the matrices and vectors needed by the constraint solvers: [mj_projectConstraint](https://mujoco.readthedocs.io/en/stable/APIreference/APIfunctions.html#mj-projectconstraint)
 
+本地 [`mj_fwdPosition`](../src/engine/engine_forward.c) 在 `mj_transmission` 之后调用 `mj_effBuild`。积分器为 `discrete` 时，这一步在 arena 上组装本步有效度量；其它积分器只清掉度量并返回。分段见 §2.11。逆动力学 [`mj_invPosition`](../src/engine/engine_inverse.c) 同样调用，但 `flg_factor = 0`，只保留乘法用的结构。
+
 #### Stage 12: Compute sensor data that only depends on position, and the potential energy if enabled: [mj_sensorPos](https://mujoco.readthedocs.io/en/stable/APIreference/APIfunctions.html#mj-sensorpos), [mj_energyPos](https://mujoco.readthedocs.io/en/stable/APIreference/APIfunctions.html#mj-energypos)
 
 #### Velocity
@@ -147,6 +149,8 @@ velocity `mjData.qvel`. Due to the sequential dependence structure of the
 pipeline, the actual dependence is on both qpos and qvel.
 
 #### Stage 13: Compute the tendon, flex edge and actuator velocities: [mj_fwdVelocity](https://mujoco.readthedocs.io/en/stable/APIreference/APIfunctions.html#mj-fwdvelocity)
+
+`discrete` 下，[`mj_fwdVelocity`](../src/engine/engine_forward.c) 末尾调用 `mj_effShift`，把 §2.11 里只分配、尚未填数的速度相关项写上：`efm_diag`、`efm_c`、肌腱尺度 `efm_ts`、流体块 `efm_fluid`。约束参考加速度留到驱动阶段，这里只算 `mj_velocityConstraint`。
 
 #### Stage 14: Compute the body velocities and rates of change of the joint axes, again in the global coordinate frames centered at the subtree centers of mass: [mj_comVel](https://mujoco.readthedocs.io/en/stable/APIreference/APIfunctions.html#mj-comvel)
 
@@ -255,6 +259,8 @@ on the entire [integration
 state](https://mujoco.readthedocs.io/en/stable/computation/#geintegrationstate).
 
 #### Stage 19: Compute the actuator forces and activation dynamics if defined: [mj_fwdActuation](https://mujoco.readthedocs.io/en/stable/APIreference/APIfunctions.html#mj-fwdactuation)
+
+`discrete` 且求解器不是 PGS 时，`mj_fwdActuation` 之后调用 `mj_effActuation`，按当前 `ctrl` 和执行器状态填写 §2.11 预留的 `efm_as`、`efm_ak`、`efm_ca`。
 
 #### Stage 20: Compute the joint acceleration resulting from all forces except for the (still unknown) constraint forces: [mj_fwdAcceleration](https://mujoco.readthedocs.io/en/stable/APIreference/APIfunctions.html#mj-fwdacceleration)
 
@@ -925,6 +931,124 @@ flowchart TD
 - CG / Newton：先把 `qfrc_smooth`、`qacc_smooth`、`qacc`、`efc_force`、`efc_aref` 收到连续的 `i*` / `iefc_*` 缓冲，再调用 `mj_solCG_island` 或 `mj_solNewton_island`，然后 scatter 回全局 `qacc`、`qfrc_constraint`、`efc_force`。
 
 `noslip_iterations > 0` 时每个岛再跑一遍 `mj_solNoSlip_island`。PGS 或开了 noslip 时，`mj_dualFinish` 仍整块把 `efc_force` 映回 `qfrc_constraint`。不满足分岛条件时走 `mj_solPGS` / `mj_solCG` / `mj_solNewton`，island 参数为 `-1`。
+
+### 2.11 `mj_effBuild`：组装本步有效度量
+
+源文件 [`engine_metric.c`](../src/engine/engine_metric.c) 的 `mj_effBuild`（约 2868–3040 行）。公式与积分含义见 [theory-2 §5.4.4](../dynamics/mujoco-theory-2-约束和求解.md)。
+
+`discrete` 把约束求解和隐式步映射合成同一次运算，度量是
+
+$$
+\widehat{M} = M + hD + h^{2}K
+$$
+
+`mj_effBuild` 在位置阶段准备这份度量：在 arena 上分配结构，并写入只依赖当前位形的刚度。依赖速度的阻尼、流体块、右端平移留到 `mj_effShift`；依赖 `ctrl` 的执行器项留到 `mj_effActuation`。
+
+调用点：
+
+- 正向 [`mj_fwdPosition`](../src/engine/engine_forward.c)：`mj_effBuild(m, d, mj_isMetric(m), /*flg_factor=*/1)`。`mj_isMetric` 仅在 `integrator == mjINT_DISCRETE` 时为真。
+- 逆向 [`mj_invPosition`](../src/engine/engine_inverse.c)：同样的门控，`flg_factor = 0`。逆动力学只做矩阵–向量积，不为 flex 块预留分解。
+
+`active == 0` 时函数清掉上一帧的度量指针后立即返回，后面的求解仍用质量阵 \(M\)。
+
+```mermaid
+flowchart TD
+  reset["清场，active 为 0 则返回"] --> krot["缓存 flexelem_krot"]
+  krot --> lists["分配 efm_c / efm_ck，收肌腱和执行器名单"]
+  lists --> alloc["按需要分配 efm_diag、efm_fluid"]
+  alloc --> csr["选定 CSR 模式并组装 flex 刚度"]
+  csr --> contact["effContactBuild：被动接触 rank-1 行"]
+  contact --> factor["flg_factor 时 effBlocks 预留分解"]
+  factor --> island["有岛且未占 efm_L 时 effIslandBuild"]
+```
+
+**1. 清场。** 把 `efm_active`、`nefmK`、`nefmT`、`nefmA`、`nefmcon`、`nefmdof`、`nefmL` 置 0，并把 `efm_diag`、`efm_K_*`、`efm_fluid`、`efm_con_*`、`efm_L` 等指针置空。arena 上的旧块随本步重分配失效，这些指针必须先断开。
+
+**2. 共旋单元刚度缓存。** `mjd_flexInterp_cacheKrot` 按当前位形把插值 flex 的材料刚度写入 `flexelem_krot`。后面两处会读它：速度阶段的右端平移，以及没有装进 CSR 时的无矩阵乘。这里只缓存，不组装 \(\widehat{M}\)。
+
+**3. 右端平移 `efm_c`。** 分配长度 `nv` 的 `efm_c`，对应 \(-h K v_t\)。数值要等 `qvel` 和腱速度算完，由 `mj_effShift` 写入。加速度阶段在 `efm_active` 时解
+
+$$
+(M + K_{\mathrm{code}})\, a_{\mathrm{smooth}} = \texttt{qfrc\_smooth} + \texttt{efm\_c}\ (+ \texttt{efm\_ca})
+$$
+
+**4. 关节对角刚度 `efm_ck`。** 分配 `efm_ck` 后调用 `effDiagStiff`。弹簧开启时，按当前关节位置（塑性关节用 `d->plastic`）算弹簧力对位移的导数，钳到非负再乘 \(h\)：
+
+| 关节 | 写入 |
+|------|------|
+| 滑动副、铰链 | 该自由度一个标量 \(h\,k(x)\) |
+| 自由关节平动、球关节 | 三个平动或三个转动自由度共用同一个各向同性 \(h\,k\) |
+
+弹簧关闭时 `efm_ck` 保持 0。整段刚度都是 0 时再扫 `dofDampPossible`：关节阻尼、阻尼多项式，或挂在该关节上的执行器阻尼，任一存在就把 `any_diag` 置上。这一位只决定后面要不要分配对角数组。阻尼依赖 `qvel`，在 `mj_effShift` 里由 `effDiagDamp` 合成
+
+$$
+\texttt{efm\_diag}_i = h\,B'_i + h\,\texttt{efm\_ck}_i
+$$
+
+**5. 肌腱名单。** `mj_effCouplings` 在积分器为 discrete 且求解器不是 PGS 时为真。为真时分配 `efm_tid`、`efm_ts`、`efm_tk`，把「有刚度或阻尼、且当前醒着」的肌腱 id 收进 `efm_tid[0 .. nefmT)`。睡着的肌腱排除，和被动力的睡眠过滤一致。`efm_ts` 先写 0；尺度 \(h^{2}k + hb\) 在 `mj_effShift` 里按腱长和腱速度再填。PGS 下这个名单为空：对偶求解从骨干因子组装 \(AR\)，装不下跨树的肌腱耦合，肌腱力留在显式侧。
+
+**6. 执行器名单。** 同样只在 `mj_effCouplings` 为真时考虑。偏置或增益属于 affine、SO3、muscle、dcmotor 的执行器，其位置或速度反馈能贡献正定的 \(K\) 或 \(D\)。有这类执行器就分配 `efm_aid`、`efm_as`、`efm_ak`，以及长度 `nv` 的 `efm_ca` 并清零。名单在这里定；增益和偏置依赖 `ctrl` 与执行器状态，到 `mj_effActuation` 才写。`efm_ca` 是执行器那一份右端平移，和 `efm_c` 分开加。
+
+**7. 决定对角、流体、扭转要不要占数组。** 弹簧和阻尼同时关掉时，被动力整段被跳过，流体和扭转也不进度量。
+
+- `any_fluid`：黏度或密度非零。`efm_fluid` 长度为 `nC`，与 \(M\) 的下三角稀疏模式相同。数值在 `mj_effShift` 里只填阻力 Jacobian（Stokes 与二次阻力），再乘 \(-h\) 后加进 \(qH\)。Magnus、Kutta、附加质量不进这块。
+- `any_twist`：非刚体 flex 带 1D DER 杆扭转，且允许耦合项。扭转稍后用三对角精确解处理；这里分配对角数组，是为了给预条件留位置。
+- `efm_diag`：关节对角、肌腱、执行器、流体、扭转任一需要就分配，并配套 `efm_sdiag`。它是折进 \(qH\) 骨干的那条对角。
+
+**8. 选定 flex 刚度的组装方式。**
+
+$$
+s_1 = \begin{cases} h^{2} & \text{弹簧开启} \\ 0 & \text{弹簧关闭} \end{cases}
+\qquad
+s_2 = \begin{cases} h & \text{阻尼开启} \\ 0 & \text{阻尼关闭} \end{cases}
+$$
+
+对应的力被 disable 时该系数为 0，稀疏结构仍按两项都在来数。`efm_active` 在这里才真正打开：
+
+| 值 | 条件 | 含义 |
+|----|------|------|
+| `EFM_ACTIVE`（1） | 默认 | 简单 flex 走 3×3 顶点块 CSR，其余 flex 用无矩阵算子 |
+| `EFM_ACTIVE_GENERAL`（2） | Newton，且并非所有活动 flex 都能走简单路径 | 整份刚度经附着 Jacobian 拉回成通用 CSR，后面不再走无矩阵算子 |
+
+`krot` 只在通用组装、或插值 flex 可组装时传给装配函数。同时分配 `efm_K_rownnz`、`efm_K_rowadr`（长度 `nv`）。即使最后没有非零元，求解器也能按行查询。
+
+**9. 把 flex 刚度装进 CSR。** `assemble_any` 在存在标准 flex 刚度或被动 flex 接触时为真。Newton 再额外扫描弯曲、拉伸和已处理的插值 flex，因为 Hessian 需要显式矩阵。
+
+- `assemble_any && gen_csr`：`mjd_flexStiff_assembleGenArena` 一次做完。通用稀疏模式算好后，立刻在 arena 上分配 `efm_K_colind`、`efm_K_val`，并填上 \(s_1 K + s_2 D\)。返回值是非零元个数 `nefmK`。
+- 只是 `assemble_any`：第一次 `mjd_flexStiff_assemble(..., NULL, NULL)` 只数非零元、填行指针，不写数值。
+
+被动 flex 接触不进这个 CSR，放在下一步。
+
+**10. 被动 flex 接触：`effContactBuild`。** 弹簧或阻尼至少开一个时调用 `effContactBuild(m, d, h*h)`。它只处理 `contact.exclude == 4` 的被动 flex 接触对：
+
+1. `mjd_flexContactStiffness` 得到刚度，乘接触雅可比，压成一行。
+2. 每个接触在 `efm_con_ind` / `efm_con_val` 里打包成 `[nnz, conid, 列…]` 和 `[h^{2}k, 力, 雅可比…]`。
+3. 不影响任何自由度的接触把 `exclude` 改成 3，与被动力原来的标记一致。
+
+接触对的支撑随接触集变化。塞进 CSR 是每个接触 \(O(\mathrm{nnz}^{2})\)；rank-1 行是每对 \(O(\mathrm{nnz})\)。行上的力稍后由 `mj_effContactForce` 加进被动力，右端平移 \(-hKv\) 由 `mj_effShift` 用同一行计算。
+
+**11. 补写 CSR，并预留 flex 块分解。** `nefmK > 0` 且不是通用路径时，这里才分配 `colind` / `val`，第二次调用 `mjd_flexStiff_assemble` 写入数值。通用路径在第 9 步已经写过。
+
+`flg_factor == 1` 时调用 `effBlocks`：
+
+- 按 `efm_K_rownnz` 找出被刚度盖住的顶点三元组（每个 flex 点的 3 个滑动自由度），记入 `efm_dofid`、`nefmdof`。第一个三元组不一定落在 3 的倍数上，因为 flex 前面可以先声明别的关节。
+- 对 1D 杆和 2D flex，在 `efm_L` 里预留这块的稀疏 Cholesky。刚度在本步内不变，分解一次后，预条件每次应用就是一次直接求解。
+
+逆动力学 `flg_factor == 0`，只保留 CSR 供乘法。`nefmK == 0` 时把行指针和行非零个数清零。
+
+**12. 按岛列出 flex 三元组。** 四个条件同时成立才调用 `effIslandBuild`：已经分出约束岛、本步有约束、模型有 flex、没开 IPC，而且 `efm_L` 没被第 11 步的 Cholesky 占用。
+
+它把三份列表打进 `efm_L` 尾部：本岛盖住的顶点三元组、仅弯曲的自由度、仍走无矩阵路径的 flex 编号。`mj_effMulAddIsland` 和 `mj_effPrecIsland` 按岛取这些表，避免每次 CG 迭代再扫全部 `nefmdof + nefm0dof + nflex`。IPC 自己解整体问题，不用这套岛列表。Cholesky 已占 `efm_L` 时，岛上的乘法和预条件改走因子。
+
+**本函数结束时度量里有什么。**
+
+| 已在 `mj_effBuild` 写好 | 只分配，数值在后面 |
+|-------------------------|--------------------|
+| 关节刚度 `efm_ck` | `efm_diag`、`efm_c`（`mj_effShift`，FD Stage 13） |
+| flex CSR `efm_K`（\(h^{2}K + hD\)） | 肌腱尺度 `efm_ts`（`mj_effShift`） |
+| 接触 rank-1 行 | 流体块 `efm_fluid`（`mj_effShift`） |
+| 肌腱、执行器的 id 名单 | 执行器尺度和 `efm_ca`（`mj_effActuation`，FD Stage 19 之后） |
+| 盖住的自由度与 Cholesky 预留（`flg_factor = 1`） | \(qH\) 的数值分解（速度阶段刷新） |
 
 ## 3 Mujoco数据结构细节
 
