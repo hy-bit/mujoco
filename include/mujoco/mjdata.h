@@ -279,7 +279,7 @@ typedef struct mjData_ {
 
   // computed by mj_fwdPosition/mj_makeM
   mjtNum* crb;               // com-based composite inertia and mass             (nbody x 10)
-  mjtNum* M;                 // inertia (sparse)                                 (nC x 1)	// 无分支时，M存储下三角
+  mjtNum* M;                 // inertia (sparse)                                 (nC x 1)	// M存储下三角
 
   // computed by mj_fwdPosition/mj_factorM
   mjtNum* qLD;               // L'*D*L factorization of M (sparse)               (nC x 1)

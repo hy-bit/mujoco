@@ -173,6 +173,10 @@ int main(int argc, char** argv) {
   if (!d) {
     return Finish("Could not allocate mjData", m);
   }
+  // XML <keyframe> 不随 mj_makeData 生效。GDS 对标（如 LinkRot 初速）依赖第 0 个 key。
+  if (m->nkey > 0) {
+    mj_resetDataKeyframe(m, d, 0);
+  }
 
   std::printf("simulationtest: %d steps at dt=%g, hy_debug_output=0x%x\n",
               nstep, m->opt.timestep, m->opt.hy_debug_output);
